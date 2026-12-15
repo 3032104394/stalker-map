@@ -6,6 +6,9 @@ on:
     paths:
       - '.github/workflows/build-apk.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -29,14 +32,16 @@ jobs:
           npm install --legacy-peer-deps
           npm run build
 
-      - name: Locate web build and bundle offline tiles
+      - name: Bundle and optimize offline tiles
         run: |
           export WEB_DIR=$(find dist -name "index.html" -printf "%h\n" | head -n 1)
           echo "WEB_DIR=$WEB_DIR" >> $GITHUB_ENV
-          echo "Found web build in: $WEB_DIR"
+          pip install --break-system-packages pillow
 
           python3 - << 'EOF'
           import os, re, subprocess, shutil
+          from concurrent.futures import ThreadPoolExecutor
+          from PIL import Image
 
           web_dir = os.environ["WEB_DIR"]
           joric_repos = set()
@@ -58,10 +63,8 @@ jobs:
           for repo in joric_repos:
               repo_url = f"https://github.com/joric/{repo}.git"
               tmp_dir = f"/tmp/joric_{repo}"
-              print(f"Cloning {repo_url}...")
               res = subprocess.run(["git", "clone", "--depth", "1", repo_url, tmp_dir])
               if res.returncode != 0:
-                  print(f"Warning: failed to clone {repo_url}")
                   continue
               dst = os.path.join(offline_dir, repo)
               shutil.copytree(
@@ -70,6 +73,23 @@ jobs:
                   dirs_exist_ok=True
               )
               shutil.rmtree(tmp_dir, ignore_errors=True)
+
+          jpgs = []
+          for root, _, files in os.walk(offline_dir):
+              for fname in files:
+                  if fname.lower().endswith(('.jpg', '.jpeg')):
+                      jpgs.append(os.path.join(root, fname))
+
+          def compress_jpg(path):
+              try:
+                  with Image.open(path) as img:
+                      img.convert("RGB").save(path, "JPEG", quality=65, optimize=True)
+              except Exception:
+                  pass
+
+          print(f"Optimizing {len(jpgs)} tile images...")
+          with ThreadPoolExecutor(max_workers=4) as ex:
+              list(ex.map(compress_jpg, jpgs))
 
           if joric_repos:
               for root, _, files in os.walk(web_dir):
@@ -88,7 +108,6 @@ jobs:
                               )
                           if new_text != text:
                               open(fpath, 'w', encoding='utf-8').write(new_text)
-                              print("Patched offline tile URLs in:", fpath)
           EOF
           du -sh "$WEB_DIR"
 
@@ -108,7 +127,7 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Optimize Gradle for large assets and build APK
+      - name: Build APK
         run: |
           echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g" >> android/gradle.properties
           python3 - << 'EOF'
@@ -122,9 +141,11 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: stalker2-offline-map-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Publish direct APK to Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk stalker2-offline-map.apk
+          gh release delete v1 --cleanup-tag --yes || true
+          gh release create v1 stalker2-offline-map.apk --target master --title "Stalker 2 Offline Map" --notes "Direct offline APK without ZIP"
           
