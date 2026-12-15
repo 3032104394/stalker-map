@@ -1,0 +1,130 @@
+name: Build Stalker 2 Offline APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-apk.yml'
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies and build web app
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+
+      - name: Locate web build and bundle offline tiles
+        run: |
+          export WEB_DIR=$(find dist -name "index.html" -printf "%h\n" | head -n 1)
+          echo "WEB_DIR=$WEB_DIR" >> $GITHUB_ENV
+          echo "Found web build in: $WEB_DIR"
+
+          python3 - << 'EOF'
+          import os, re, subprocess, shutil
+
+          web_dir = os.environ["WEB_DIR"]
+          joric_repos = set()
+          for root, _, files in os.walk(web_dir):
+              for fname in files:
+                  if fname.endswith(('.js', '.json', '.html', '.css')):
+                      fpath = os.path.join(root, fname)
+                      try:
+                          text = open(fpath, 'r', encoding='utf-8', errors='ignore').read()
+                      except Exception:
+                          continue
+                      for m in re.findall(r'https://joric\.github\.io/([a-zA-Z0-9_-]+)', text):
+                          joric_repos.add(m)
+
+          print("Detected joric repos:", joric_repos)
+          offline_dir = os.path.join(web_dir, "offline_tiles")
+          os.makedirs(offline_dir, exist_ok=True)
+
+          for repo in joric_repos:
+              repo_url = f"https://github.com/joric/{repo}.git"
+              tmp_dir = f"/tmp/joric_{repo}"
+              print(f"Cloning {repo_url}...")
+              res = subprocess.run(["git", "clone", "--depth", "1", repo_url, tmp_dir])
+              if res.returncode != 0:
+                  print(f"Warning: failed to clone {repo_url}")
+                  continue
+              dst = os.path.join(offline_dir, repo)
+              shutil.copytree(
+                  tmp_dir, dst,
+                  ignore=shutil.ignore_patterns('.git', '7', '8'),
+                  dirs_exist_ok=True
+              )
+              shutil.rmtree(tmp_dir, ignore_errors=True)
+
+          if joric_repos:
+              for root, _, files in os.walk(web_dir):
+                  for fname in files:
+                      if fname.endswith(('.js', '.json', '.html', '.css')):
+                          fpath = os.path.join(root, fname)
+                          try:
+                              text = open(fpath, 'r', encoding='utf-8', errors='ignore').read()
+                          except Exception:
+                              continue
+                          new_text = text
+                          for repo in joric_repos:
+                              new_text = new_text.replace(
+                                  f"https://joric.github.io/{repo}",
+                                  f"/offline_tiles/{repo}"
+                              )
+                          if new_text != text:
+                              open(fpath, 'w', encoding='utf-8').write(new_text)
+                              print("Patched offline tile URLs in:", fpath)
+          EOF
+          du -sh "$WEB_DIR"
+
+      - name: Initialize Capacitor Android project
+        run: |
+          npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 --legacy-peer-deps
+          cat << EOF > capacitor.config.json
+          {
+            "appId": "com.stalker2.offlinemap",
+            "appName": "Stalker 2 Map",
+            "webDir": "$WEB_DIR",
+            "android": {
+              "allowMixedContent": true
+            }
+          }
+          EOF
+          npx cap add android
+          npx cap sync android
+
+      - name: Optimize Gradle for large assets and build APK
+        run: |
+          echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g" >> android/gradle.properties
+          python3 - << 'EOF'
+          p = "android/app/build.gradle"
+          txt = open(p).read()
+          if "noCompress" not in txt:
+              txt = txt.replace("android {", "android {\n    androidResources {\n        noCompress += ['jpg', 'jpeg', 'png', 'webp', 'json']\n    }", 1)
+              open(p, "w").write(txt)
+          EOF
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stalker2-offline-map-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          
