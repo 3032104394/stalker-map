@@ -1,4 +1,4 @@
-name: Build Stalker 2 Offline APK
+name: Build Joric Stalker 2 Offline APK
 
 on:
   workflow_dispatch:
@@ -27,33 +27,63 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Install dependencies and build web app
+      - name: Prepare static site and bundle lightweight offline assets
         run: |
-          npm install --legacy-peer-deps
-          npm run build
-
-      - name: Bundle and optimize offline tiles
-        run: |
-          export WEB_DIR=$(find dist -name "index.html" -printf "%h\n" | head -n 1)
-          echo "WEB_DIR=$WEB_DIR" >> $GITHUB_ENV
           pip install --break-system-packages pillow
-
           python3 - << 'EOF'
-          import os, re, subprocess, shutil
+          import os, re, subprocess, shutil, urllib.request, hashlib
           from concurrent.futures import ThreadPoolExecutor
           from PIL import Image
 
-          web_dir = os.environ["WEB_DIR"]
+          src_dir = "."
+          if not os.path.exists("index.html"):
+              for root, _, files in os.walk("."):
+                  if ".git" in root:
+                      continue
+                  if "index.html" in files:
+                      src_dir = root
+                      break
+
+          web_dir = os.path.abspath("www_offline")
+          if os.path.exists(web_dir):
+              shutil.rmtree(web_dir)
+
+          shutil.copytree(
+              src_dir, web_dir,
+              ignore=shutil.ignore_patterns('.git', '.github', 'scripts', 'node_modules', 'android', 'www_offline', '*.py', '*.md')
+          )
+
+          # Helper: copy directory while skipping only high zoom folders (tiles/6, tiles/7, tiles/8) and huge raw files
+          def copy_tiles_clean(src, dst):
+              for root, dirs, files in os.walk(src):
+                  rel = os.path.relpath(root, src)
+                  parts = rel.replace("\\", "/").split("/")
+                  if ".git" in parts:
+                      dirs[:] = []
+                      continue
+                  # Skip zoom levels >= 6 when inside a tiles/ directory
+                  if os.path.basename(root).lower() == "tiles":
+                      dirs[:] = [d for d in dirs if d not in ("6", "7", "8", "9")]
+                  else:
+                      dirs[:] = [d for d in dirs if d != ".git"]
+                  out_dir = dst if rel == "." else os.path.join(dst, rel)
+                  os.makedirs(out_dir, exist_ok=True)
+                  for f in files:
+                      if f.endswith(('.py', '.md', '.zip', '.7z', '.psd')):
+                          continue
+                      sp = os.path.join(root, f)
+                      if os.path.getsize(sp) > 10 * 1024 * 1024:
+                          continue
+                      shutil.copy2(sp, os.path.join(out_dir, f))
+
+          # 1. Detect and clone referenced joric.github.io repos
           joric_repos = set()
           for root, _, files in os.walk(web_dir):
               for fname in files:
                   if fname.endswith(('.js', '.json', '.html', '.css')):
                       fpath = os.path.join(root, fname)
-                      try:
-                          text = open(fpath, 'r', encoding='utf-8', errors='ignore').read()
-                      except Exception:
-                          continue
-                      for m in re.findall(r'https://joric\.github\.io/([a-zA-Z0-9_-]+)', text):
+                      text = open(fpath, 'r', encoding='utf-8', errors='ignore').read()
+                      for m in re.findall(r'(?:https?:)?//joric\.github\.io/([a-zA-Z0-9_-]+)', text):
                           joric_repos.add(m)
 
           print("Detected joric repos:", joric_repos)
@@ -67,58 +97,99 @@ jobs:
               if res.returncode != 0:
                   continue
               dst = os.path.join(offline_dir, repo)
-              shutil.copytree(
-                  tmp_dir, dst,
-                  ignore=shutil.ignore_patterns('.git', '7', '8'),
-                  dirs_exist_ok=True
-              )
+              if "extras" in repo.lower():
+                  dlc_items = [x for x in os.listdir(tmp_dir) if "dlc" in x.lower()]
+                  if dlc_items:
+                      os.makedirs(dst, exist_ok=True)
+                      for item in dlc_items:
+                          s = os.path.join(tmp_dir, item)
+                          d = os.path.join(dst, item)
+                          if os.path.isdir(s):
+                              copy_tiles_clean(s, d)
+                          else:
+                              shutil.copy2(s, d)
+                  else:
+                      copy_tiles_clean(tmp_dir, dst)
+              else:
+                  copy_tiles_clean(tmp_dir, dst)
               shutil.rmtree(tmp_dir, ignore_errors=True)
 
-          jpgs = []
+          # Compress tile images
+          imgs = []
           for root, _, files in os.walk(offline_dir):
               for fname in files:
-                  if fname.lower().endswith(('.jpg', '.jpeg')):
-                      jpgs.append(os.path.join(root, fname))
+                  if fname.lower().endswith(('.jpg', '.jpeg', '.webp')):
+                      imgs.append(os.path.join(root, fname))
 
-          def compress_jpg(path):
+          def compress_img(path):
               try:
+                  ext = os.path.splitext(path)[1].lower()
                   with Image.open(path) as img:
-                      img.convert("RGB").save(path, "JPEG", quality=65, optimize=True)
+                      if ext == '.webp':
+                          img.save(path, "WEBP", quality=55, method=4)
+                      else:
+                          img.convert("RGB").save(path, "JPEG", quality=55, optimize=True)
               except Exception:
                   pass
 
-          print(f"Optimizing {len(jpgs)} tile images...")
+          print(f"Compressing {len(imgs)} tiles...")
           with ThreadPoolExecutor(max_workers=4) as ex:
-              list(ex.map(compress_jpg, jpgs))
+              list(ex.map(compress_img, imgs))
 
+          # Rewrite joric.github.io URLs to local paths
           if joric_repos:
               for root, _, files in os.walk(web_dir):
                   for fname in files:
                       if fname.endswith(('.js', '.json', '.html', '.css')):
                           fpath = os.path.join(root, fname)
-                          try:
-                              text = open(fpath, 'r', encoding='utf-8', errors='ignore').read()
-                          except Exception:
-                              continue
+                          text = open(fpath, 'r', encoding='utf-8', errors='ignore').read()
                           new_text = text
                           for repo in joric_repos:
-                              new_text = new_text.replace(
-                                  f"https://joric.github.io/{repo}",
-                                  f"/offline_tiles/{repo}"
+                              new_text = re.sub(
+                                  rf'(?:https?:)?//joric\.github\.io/{re.escape(repo)}',
+                                  f'/offline_tiles/{repo}',
+                                  new_text
                               )
                           if new_text != text:
                               open(fpath, 'w', encoding='utf-8').write(new_text)
+
+          # 2. Download external CDN libs & cap maxNativeZoom to 5
+          vendor_dir = os.path.join(web_dir, "vendor")
+          os.makedirs(vendor_dir, exist_ok=True)
+          index_path = os.path.join(web_dir, "index.html")
+          if os.path.exists(index_path):
+              html = open(index_path, 'r', encoding='utf-8', errors='ignore').read()
+              urls = set(re.findall(r'(?:src|href)=["\'](https?://[^"\']+\.(?:js|css)[^"\']*)["\']', html))
+              headers = {'User-Agent': 'Mozilla/5.0'}
+              for url in urls:
+                  try:
+                      ext = '.css' if '.css' in url.split('?')[0] else '.js'
+                      h = hashlib.md5(url.encode()).hexdigest()[:10]
+                      local_name = f"lib_{h}{ext}"
+                      local_path = os.path.join(vendor_dir, local_name)
+                      req = urllib.request.Request(url, headers=headers)
+                      with urllib.request.urlopen(req, timeout=20) as r:
+                          data = r.read()
+                      if 'leaflet' in url.lower() and ext == '.js':
+                          data += b"\n;(function(){if(window.L&&L.TileLayer){var o=L.TileLayer.prototype.initialize;L.TileLayer.prototype.initialize=function(u,p){p=Object.assign({},p);if(!p.maxNativeZoom||p.maxNativeZoom>5)p.maxNativeZoom=5;return o.call(this,u,p);};}})();\n"
+                      open(local_path, 'wb').write(data)
+                      html = html.replace(url, f"/vendor/{local_name}")
+                  except Exception as e:
+                      print(f"Skip CDN {url}: {e}")
+              open(index_path, 'w', encoding='utf-8').write(html)
           EOF
-          du -sh "$WEB_DIR"
+          echo "Total files:" && find www_offline -type f | wc -l
+          du -sh www_offline
 
       - name: Initialize Capacitor Android project
         run: |
+          [ -f package.json ] || npm init -y
           npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 --legacy-peer-deps
-          cat << EOF > capacitor.config.json
+          cat << 'EOF' > capacitor.config.json
           {
-            "appId": "com.stalker2.offlinemap",
-            "appName": "Stalker 2 Map",
-            "webDir": "$WEB_DIR",
+            "appId": "com.joric.stalker2map",
+            "appName": "Joric Stalker 2 Map",
+            "webDir": "www_offline",
             "android": {
               "allowMixedContent": true
             }
@@ -127,7 +198,7 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Build APK
+      - name: Build, align, sign and verify Release APK
         run: |
           echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g" >> android/gradle.properties
           python3 - << 'EOF'
@@ -139,13 +210,20 @@ jobs:
           EOF
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
+          cd ..
 
-      - name: Publish direct APK to Releases
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -v -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
+          keytool -genkeypair -v -keystore release.keystore -storepass stalker123 -keypass stalker123 -alias stalker -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=StalkerMap, OU=Zone, O=Stalker, L=Odesa, ST=UA, C=UA"
+          "$BUILD_TOOLS/apksigner" sign --ks release.keystore --ks-pass pass:stalker123 --ks-key-alias stalker --key-pass pass:stalker123 --out joric-stalker2-offline.apk aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose joric-stalker2-offline.apk
+          ls -lh joric-stalker2-offline.apk
+
+      - name: Publish signed Release APK to Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk stalker2-offline-map.apk
           gh release delete v1 --cleanup-tag --yes || true
-          gh release create v1 stalker2-offline-map.apk --target master --title "Stalker 2 Offline Map" --notes "Direct offline APK without ZIP"
+          gh release create v1 joric-stalker2-offline.apk --target main --title "Joric Stalker 2 Offline Map" --notes "Signed Release offline APK"
           
